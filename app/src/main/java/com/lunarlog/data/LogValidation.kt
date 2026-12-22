@@ -5,7 +5,6 @@ import java.time.LocalDate
 /** Shared by interactive writes and backup validation. Missing and explicit zero are distinct entries. */
 object LogValidation {
     const val MAX_BACKUP_BYTES = 10 * 1024 * 1024
-    const val MAX_BACKUP_RECORDS = 100_000
 
     fun date(epochDay: Long): LocalDate {
         val date = LocalDate.ofEpochDay(epochDay)

@@ -22,9 +22,9 @@ import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.launch
-import java.io.ByteArrayOutputStream
+import com.lunarlog.data.backup.BackupPayloadV2
+import com.lunarlog.data.backup.BackupStreams
 import java.io.IOException
-import java.nio.charset.StandardCharsets
 import java.time.LocalDate
 import javax.inject.Inject
 
@@ -36,10 +36,6 @@ class SettingsViewModel @Inject constructor(
     private val symptomRepository: com.lunarlog.data.SymptomRepository,
     @ApplicationContext private val context: Context
 ) : ViewModel() {
-
-    private companion object {
-        const val MAX_BACKUP_BYTES = com.lunarlog.data.LogValidation.MAX_BACKUP_BYTES
-    }
 
     val redactWidgets = userPreferencesRepository.redactWidgets.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), false)
     fun setRedactWidgets(value: Boolean) = launchSafely {
@@ -204,102 +200,143 @@ class SettingsViewModel @Inject constructor(
         catch (error: Exception) { _message.value = error.message ?: "Unable to save. Please try again." }
     }
 
-    fun exportData(uri: Uri) {
+    private val journal = RestoreJournal(context.noBackupFilesDir)
+    private val recoveryFile get() = journal.recovery
+    val hasRecoveryBackup = MutableStateFlow(recoveryFile.exists())
+    internal val unfinished = MutableStateFlow(journal.read()?.step)
+    val restorePreview = MutableStateFlow<String?>(null)
+    private var pendingRestore: BackupPayloadV2? = null
+    private var rollingBack = false
+
+    private fun backupOperation(action: suspend () -> String) {
         if (_isRestoring.value) return
         _isRestoring.value = true
         viewModelScope.launch {
             try {
-                val json = dataManagementRepository.createBackupJson()
-                withContext(Dispatchers.IO) {
-                    val outputStream = context.contentResolver.openOutputStream(uri)
-                        ?: throw IOException("The selected destination could not be opened")
-                    outputStream.use { it.write(json.toByteArray(StandardCharsets.UTF_8)) }
-                }
-                _message.value = "Backup saved successfully."
-            } catch (e: kotlinx.coroutines.CancellationException) { throw e
-            } catch (e: Exception) {
-                _message.value = "Backup failed: ${e.localizedMessage}"
-            } finally { _isRestoring.value = false }
+                _message.value = action()
+            } catch (cancelled: kotlinx.coroutines.CancellationException) {
+                throw cancelled
+            } catch (error: Exception) {
+                _message.value = error.localizedMessage ?: "Could not complete the operation."
+            } finally {
+                unfinished.value = journal.read()?.step
+                hasRecoveryBackup.value = recoveryFile.exists()
+                _isRestoring.value = false
+            }
         }
     }
 
-    val restorePreview = MutableStateFlow<String?>(null)
-    private var pendingRestore: String? = null
-    private val recoveryFile get() = java.io.File(context.noBackupFilesDir, "pre-restore.json")
-    val hasRecoveryBackup = MutableStateFlow(recoveryFile.exists())
+    fun exportData(uri: Uri) = backupOperation {
+        withContext(Dispatchers.IO) {
+            val payload = dataManagementRepository.snapshot()
+            val bytes = BackupStreams.measure(payload)
+            require(bytes <= BackupStreams.MAX_BYTES) { "Export exceeds the 32 MiB portable backup limit." }
+            val output = context.contentResolver.openOutputStream(uri, "wt")
+                ?: throw IOException("The selected destination could not be opened")
+            output.use { BackupStreams.write(payload, it) }
+            when {
+                bytes >= BackupStreams.MAX_BYTES * 9 / 10 -> "Backup saved. Approaching the 32 MiB limit."
+                BackupStreams.recordCount(payload) >= BackupStreams.MAX_RECORDS * 9 / 10 ->
+                    "Backup saved. Approaching the 250,000 record limit."
+                else -> "Backup saved successfully."
+            }
+        }
+    }
 
-    fun cancelRestore() { pendingRestore = null; restorePreview.value = null }
+    fun cancelRestore() {
+        pendingRestore = null
+        restorePreview.value = null
+        rollingBack = false
+    }
 
     fun importData(uri: Uri) {
+        if (unfinished.value != null) return
+        preview(false) {
+            val file = java.io.File(context.noBackupFilesDir, "import-preview.tmp")
+            try {
+                val input = context.contentResolver.openInputStream(uri)
+                    ?: throw IOException("The selected backup could not be opened")
+                input.use { BackupStreams.stage(it, file) }
+                dataManagementRepository.readImport(file)
+            } finally {
+                file.delete()
+            }
+        }
+    }
+
+    fun previewRecovery() = preview(true) { BackupStreams.read(recoveryFile) }
+
+    private fun preview(recovery: Boolean, load: suspend () -> BackupPayloadV2) {
         if (_isRestoring.value) return
         _isRestoring.value = true
+        cancelRestore()
         viewModelScope.launch {
             try {
-                val jsonString = withContext(Dispatchers.IO) {
-                    val declaredLength = context.contentResolver
-                        .openAssetFileDescriptor(uri, "r")
-                        ?.use { it.length }
-                    if (declaredLength != null && declaredLength > MAX_BACKUP_BYTES) {
-                        throw IOException("Backup exceeds the 10 MB import limit")
-                    }
-
-                    val inputStream = context.contentResolver.openInputStream(uri)
-                        ?: throw IOException("The selected backup could not be opened")
-                    inputStream.use { input ->
-                        val output = ByteArrayOutputStream()
-                        val buffer = ByteArray(DEFAULT_BUFFER_SIZE)
-                        var total = 0
-                        while (true) {
-                            val count = input.read(buffer)
-                            if (count < 0) break
-                            total += count
-                            if (total > MAX_BACKUP_BYTES) {
-                                throw IOException("Backup exceeds the 10 MB import limit")
-                            }
-                            output.write(buffer, 0, count)
-                        }
-                        output.toString(StandardCharsets.UTF_8.name())
-                    }
+                val (payload, summary) = withContext(Dispatchers.IO) {
+                    val data = load()
+                    data to dataManagementRepository.describeBackup(data)
                 }
-                restorePreview.value = dataManagementRepository.previewBackup(jsonString)
-                pendingRestore = jsonString
-            } catch (e: kotlinx.coroutines.CancellationException) { throw e }
-            catch (e: Exception) { _message.value = "Cannot restore: ${e.localizedMessage}" }
-            finally { _isRestoring.value = false }
+                pendingRestore = payload
+                rollingBack = recovery
+                restorePreview.value = summary + if (recovery)
+                    "\nThis rolls back to the private copy. Changes since the restore will be lost."
+                else "\nYour current records will replace the private recovery copy."
+            } catch (cancelled: kotlinx.coroutines.CancellationException) {
+                throw cancelled
+            } catch (error: Exception) {
+                _message.value = "Cannot restore: ${error.localizedMessage}"
+            } finally {
+                _isRestoring.value = false
+            }
         }
     }
 
     fun confirmRestore() {
         if (_isRestoring.value) return
-        val json = pendingRestore ?: return
-        _isRestoring.value = true
-        viewModelScope.launch {
-            try {
-                val previous = dataManagementRepository.createBackupJson()
-                withContext(Dispatchers.IO) {
-                    val atomic = android.util.AtomicFile(recoveryFile)
-                    val stream = atomic.startWrite()
-                    try { stream.write(previous.toByteArray(Charsets.UTF_8)); atomic.finishWrite(stream) }
-                    catch (error: Exception) { atomic.failWrite(stream); throw error }
-                }
-                hasRecoveryBackup.value = true
-                dataManagementRepository.restoreFromJson(json)
-                restoreNotificationSchedules()
-                cancelRestore()
-                _message.value = "Data restored. The previous data is available in the recovery backup."
-            } catch (e: kotlinx.coroutines.CancellationException) { throw e }
-            catch (e: Exception) { _message.value = "Restore failed: ${e.localizedMessage}" }
-            finally { _isRestoring.value = false }
+        val payload = pendingRestore ?: return
+        val recovery = rollingBack
+        cancelRestore()
+        backupOperation {
+            withContext(Dispatchers.IO) {
+                if (!recovery) journal.preserve(dataManagementRepository.snapshot(privateRecovery = true))
+                journal.mark(RestoreJournal.Pending(RestoreJournal.Step.RECORDS))
+                dataManagementRepository.replaceRecords(payload, privateRecovery = recovery)
+                val next = RestoreJournal.Pending(RestoreJournal.Step.SETTINGS, payload.data.preferences)
+                journal.mark(next)
+                finishRestore(next)
+            }
         }
     }
 
-    fun exportRecovery(uri: Uri) {
-        launchSafely {
-            withContext(Dispatchers.IO) {
-                val output = context.contentResolver.openOutputStream(uri) ?: error("Destination cannot be opened")
-                output.use { recoveryFile.inputStream().use { input -> input.copyTo(it) } }
-            }
-            _message.value = "Recovery backup saved. You can restore this file using Restore backup."
+    fun retryRestore() = backupOperation {
+        withContext(Dispatchers.IO) { finishRestore(requireNotNull(journal.read())) }
+    }
+
+    private suspend fun finishRestore(pending: RestoreJournal.Pending): String {
+        check(pending.step != RestoreJournal.Step.RECORDS) { "Review your records before continuing" }
+        if (pending.step == RestoreJournal.Step.SETTINGS) {
+            pending.settings?.let { userPreferencesRepository.restoreBackupPreferences(it) }
+            journal.mark(RestoreJournal.Pending(RestoreJournal.Step.REMINDERS))
+        }
+        NotificationWorkScheduler.cancelMedicationReminders(context)
+        restoreNotificationSchedules()
+        journal.finish()
+        return "Records restored. Reminder schedules requested."
+    }
+
+    fun acceptCurrentRecords() = backupOperation {
+        withContext(Dispatchers.IO) {
+            journal.finish()
+            "Kept current data. The private copy remains available until the next restore or reset."
+        }
+    }
+
+    fun exportRecovery(uri: Uri) = backupOperation {
+        withContext(Dispatchers.IO) {
+            dataManagementRepository.readImport(recoveryFile)
+            val output = context.contentResolver.openOutputStream(uri, "wt") ?: error("Destination cannot be opened")
+            output.use { recoveryFile.inputStream().use { input -> input.copyTo(it) } }
+            "Recovery backup saved."
         }
     }
 
@@ -309,7 +346,12 @@ class SettingsViewModel @Inject constructor(
         viewModelScope.launch {
             try {
                 dataManagementRepository.nukeData()
-                withContext(Dispatchers.IO) { android.util.AtomicFile(recoveryFile).delete() }
+                withContext(Dispatchers.IO) {
+                    journal.reset()
+                    java.io.File(context.noBackupFilesDir, "import-preview.tmp").delete()
+                }
+                unfinished.value = null
+                cancelRestore()
                 hasRecoveryBackup.value = false
                 userPreferencesRepository.clearAll()
                 NotificationWorkScheduler.cancelMedicationReminders(context)

@@ -65,10 +65,28 @@ class MainActivity : AppCompatActivity() {
      */
     private val authUnavailableMessage = MutableStateFlow<String?>(null)
 
+    val hidePreviews: Boolean
+        get() = getSharedPreferences("display_privacy", MODE_PRIVATE).getBoolean("hide_previews", false)
+
+    fun setPreviewProtection(enabled: Boolean) {
+        getSharedPreferences("display_privacy", MODE_PRIVATE).edit().putBoolean("hide_previews", enabled).apply()
+        applyPreviewProtection(enabled)
+    }
+
+    private fun applyPreviewProtection(enabled: Boolean) {
+        if (android.os.Build.VERSION.SDK_INT >= 33) {
+            setRecentsScreenshotEnabled(!enabled)
+        } else {
+            val flag = android.view.WindowManager.LayoutParams.FLAG_SECURE
+            if (enabled) window.addFlags(flag) else window.clearFlags(flag)
+        }
+    }
+
     override fun onCreate(savedInstanceState: Bundle?) {
         val splashScreen = installSplashScreen()
         enableEdgeToEdge()
         super.onCreate(savedInstanceState)
+        applyPreviewProtection(hidePreviews)
         pendingDeepLink.value = if (savedInstanceState?.containsKey(PENDING_LINK_STATE) == true) {
             savedInstanceState.getString(PENDING_LINK_STATE)
         } else intent.lunarLogDeepLinkOrNull()
@@ -184,7 +202,7 @@ class MainActivity : AppCompatActivity() {
                             // after the window is already showing content — so fading into the lock
                             // screen would leave the user's cycle data legible underneath it for
                             // the length of the animation. This is about what is on the display, not
-                            // screenshots or recents thumbnails (the app allows those). Locking is
+                            // the separate recent-app preview setting. Locking is
                             // the direction where the guarantee matters, so it is instant.
                             animationSpec = if (showLockScreen) snap() else tween(280),
                             label = "lockState"

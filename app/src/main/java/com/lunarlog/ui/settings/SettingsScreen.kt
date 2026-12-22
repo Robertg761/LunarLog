@@ -179,6 +179,7 @@ fun SettingsScreen(
         if (medicationSaved) { showAddMedicationDialog = false; editingMedicationId = null; viewModel.resetMedicationSave() }
     }
     val restorePreview by viewModel.restorePreview.collectAsState()
+    val restoreStep by viewModel.unfinished.collectAsState()
     val hasRecovery by viewModel.hasRecoveryBackup.collectAsState()
     val recoveryLauncher = rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("application/json")) { uri -> uri?.let(viewModel::exportRecovery) }
     var manageSymptoms by rememberSaveable { mutableStateOf(false) }
@@ -366,7 +367,7 @@ fun SettingsScreen(
         AlertDialog(
             onDismissRequest = { if (!isRestoring) viewModel.cancelRestore() },
             title = { Text(androidx.compose.ui.res.stringResource(com.lunarlog.R.string.ui_restore_this_backup_d3357d)) },
-            text = { Text("$preview\n\nRestoring replaces the current records. A recovery backup will be saved privately on this device until your next restore or reset. Backups contain readable health data; store exported files securely.") },
+            text = { Text("$preview\n\nRestoring replaces the current records. Store exported files privately. They contain readable health data.") },
             confirmButton = {
                 TextButton(
                     enabled = !isRestoring,
@@ -702,6 +703,21 @@ fun SettingsScreen(
                 SettingsSection(title = "Custom symptoms and moods") {
                     TextButton(onClick = { manageSymptoms = true }) { Text(androidx.compose.ui.res.stringResource(com.lunarlog.R.string.ui_manage_custom_choices_52cfcc)) }
                 }
+                (context as? com.lunarlog.MainActivity)?.let { activity ->
+                    var previewsHidden by remember(activity) { mutableStateOf(activity.hidePreviews) }
+                    SettingsSection(title = "Recent apps") {
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            Text("Hide app preview", Modifier.weight(1f))
+                            Switch(
+                                checked = previewsHidden,
+                                modifier = Modifier.semantics { contentDescription = "Hide app preview" },
+                                onCheckedChange = { activity.setPreviewProtection(it); previewsHidden = it }
+                            )
+                        }
+                        Text(if (android.os.Build.VERSION.SDK_INT >= 33) "Screenshots remain available."
+                            else "On this Android version, hiding previews also blocks screenshots and screen sharing.")
+                    }
+                }
                 SettingsSection(title = "Widget privacy") {
                     Text(androidx.compose.ui.res.stringResource(com.lunarlog.R.string.ui_widgets_can_display_health_information_and_allow_quick__824be5))
                     Row(verticalAlignment = Alignment.CenterVertically) {
@@ -710,12 +726,30 @@ fun SettingsScreen(
                     }
                 }
                 SettingsSection(title = "Data Management") {
+                    restoreStep?.let { step ->
+                        Text(when (step) {
+                            RestoreJournal.Step.RECORDS -> "Restore interrupted. Check your records before continuing."
+                            RestoreJournal.Step.SETTINGS -> "Records restored. Settings and reminders may still need updating."
+                            RestoreJournal.Step.REMINDERS -> "Records and settings are ready. Reminder scheduling is incomplete."
+                        })
+                        if (step != RestoreJournal.Step.RECORDS) {
+                            TextButton(onClick = { viewModel.retryRestore() }, enabled = !isRestoring) {
+                                Text(if (step == RestoreJournal.Step.SETTINGS) "Retry settings and reminders" else "Retry reminders")
+                            }
+                        }
+                        TextButton(onClick = { viewModel.acceptCurrentRecords() }, enabled = !isRestoring) {
+                            Text("Keep current data and dismiss")
+                        }
+                    }
+                    if (hasRecovery) TextButton(onClick = { viewModel.previewRecovery() }, enabled = !isRestoring) {
+                        Text("Review and restore private recovery copy")
+                    }
                     if (hasRecovery) TextButton(onClick = { recoveryLauncher.launch("lunarlog_before_restore.json") }, enabled = !isRestoring) { Text(androidx.compose.ui.res.stringResource(com.lunarlog.R.string.ui_save_previous_data_recovery_backup_04cd66)) }
                     SettingsActionRow(
                         icon = Icons.Filled.Download,
                         title = "Back up data",
                         enabled = !isRestoring,
-                        subtitle = "Save all records to a readable JSON file. Keep it somewhere private.",
+                        subtitle = "Readable JSON up to 32 MiB or 250,000 records. Store privately.",
                         onClick = {
                             exportLauncher.launch("lunarlog_backup_${System.currentTimeMillis()}.json")
                         }
@@ -723,8 +757,8 @@ fun SettingsScreen(
                     SettingsActionRow(
                         icon = Icons.Filled.Upload,
                         title = "Restore backup",
-                        subtitle = "Replaces everything currently in the app.",
-                        enabled = !isRestoring,
+                        subtitle = "Replaces current records. The private recovery copy stays until your next restore or reset.",
+                        enabled = !isRestoring && restoreStep == null,
                         onClick = { importLauncher.launch(arrayOf("application/json")) }
                     )
                     // Rewriting the database from a backup takes seconds on a large file, with nothing

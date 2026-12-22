@@ -174,7 +174,11 @@ class CycleRepository @Inject constructor(
             if (isPeriodDay) addPeriodDay(date) else removePeriodDay(date)
         }
 
-    suspend fun setPeriodRange(startDate: LocalDate, endDate: LocalDate): PeriodChangeResult =
+    suspend fun setPeriodRange(
+        startDate: LocalDate,
+        endDate: LocalDate,
+        ongoing: Boolean = endDate == LocalDate.now()
+    ): PeriodChangeResult =
         runValidatedTransaction {
             LogValidation.date(startDate.toEpochDay())
             LogValidation.date(endDate.toEpochDay())
@@ -185,14 +189,30 @@ class CycleRepository @Inject constructor(
                 return@runValidatedTransaction PeriodChangeResult.ValidationError("Cannot modify future days")
             }
 
-            var day = startDate
-            while (!day.isAfter(endDate)) {
-                val dayResult = addPeriodDay(day)
-                if (dayResult is PeriodChangeResult.ValidationError) {
-                    throw CycleInvariantViolation(dayResult.message)
-                }
-                day = day.plusDays(1)
+            val today = LocalDate.now()
+            if (ongoing && endDate != today) {
+                return@runValidatedTransaction PeriodChangeResult.ValidationError("Select today for an ongoing period")
             }
+            // Union the selection with touching intervals once, retaining the oldest ID.
+            val cycles = cycleDao.getAllCyclesSync()
+            val touching = cycles.filter {
+                it.startDate <= endDate.plusDays(1) && (it.endDate ?: today) >= startDate.minusDays(1)
+            }.sortedBy { it.startDate }
+            val first = touching.firstOrNull()
+            val last = touching.lastOrNull()
+            val keepEnd = last != null && (last.endDate ?: today) > endDate
+            val merged = (first ?: Cycle(startDate = startDate, endDate = endDate)).copy(
+                startDate = minOf(startDate, first?.startDate ?: startDate),
+                endDate = when {
+                    keepEnd -> last?.endDate
+                    ongoing -> null
+                    else -> endDate
+                },
+                endEstimated = keepEnd && last?.endEstimated == true
+            )
+            requireValidCycleInvariants((cycles - touching.toSet()) + merged)
+            touching.drop(1).forEach { cycleDao.deleteCycle(it) }
+            if (first == null) cycleDao.insertCycle(merged) else cycleDao.updateCycle(merged)
 
             PeriodChangeResult.Success(
                 action = PeriodChangeAction.PERIOD_DAY_ADDED,

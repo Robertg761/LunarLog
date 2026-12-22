@@ -6,8 +6,10 @@ Scope: findings from the audit of `fddb36884e24118e2e85dcbc680a4a0cf76baf91`, wi
 
 - Batch logging commits entries and the daily summary in one transaction. Failed saves keep the sheet and its draft; concurrent submission is disabled. Lazy legacy hydration is also transactional.
 - Shared validation rejects invalid typed values, non-finite measurements and dates outside 1900 through ten years ahead. New sleep additions cannot exceed 24 hours per day; existing excessive totals can be corrected. Granular entries are authoritative when rebuilding legacy backup summaries.
-- Backup readers and writers share a 10 MiB/100,000-record limit and validation. Export fails explicitly rather than producing a file that the app cannot restore. Users with oversized histories must reduce the data or export reports; streaming backups beyond this limit remain unsupported.
-- Restore validates before replacement, previews record counts and dates, and saves a private pre-restore file atomically. Settings can export that file for recovery. The file survives until the next restore or reset; it is excluded from Android backup and contains sensitive readable data. Database replacement is transactional; DataStore preferences are a separate storage operation.
+- Version 2 and 3 JSON files support up to 32 MiB and 250,000 records. The app streams UTF-8 and checks table lengths before deserialization. It still holds typed records in memory. Legacy version 1 imports retain a 10 MiB limit. Older installations may reject larger files.
+- A private snapshot can be restored directly even beyond the portable limits. Export and keep a copy before the next import. Reset deletes the snapshot. A private journal blocks replacement after an interruption. Review the records if commit status is uncertain, or retry just the settings and reminder work after a known commit.
+- Medication reminders check slots since the last completed scan, up to six hours late. A new time zone starts a fresh checkpoint. Spring gaps move forward by the gap and repeated times use the earlier offset. The alert opens the scheduled local date.
+- Android 13 and later can hide the recent-app thumbnail independently. Earlier Android versions use a secure window, which also disables screenshots and screen sharing.
 - Reset reseeds default symptom/mood choices and cancels reminders/notifications. It also removes the recovery file.
 
 ## Correctness and daily use

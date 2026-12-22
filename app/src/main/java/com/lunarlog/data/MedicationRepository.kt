@@ -46,12 +46,18 @@ class MedicationRepository @Inject constructor(
         medicationDao.getLogsForDateSync(date)
 
     suspend fun logMedication(log: MedicationLog) {
+        if (log.taken) validateDoseTime(log.timestamp)
         medicationDao.logMedication(log)
     }
 
     suspend fun logDose(date: Long, medicationId: Int, timestamp: Long = System.currentTimeMillis()) {
         LogValidation.date(date)
+        validateDoseTime(timestamp)
         medicationDao.logMedication(MedicationLog(date = date, medicationId = medicationId, timestamp = timestamp))
+    }
+
+    private fun validateDoseTime(timestamp: Long) {
+        require(timestamp <= System.currentTimeMillis()) { "Choose a dose time that has already passed." }
     }
 
     suspend fun removeDose(id: Long) = medicationDao.deleteDose(id)

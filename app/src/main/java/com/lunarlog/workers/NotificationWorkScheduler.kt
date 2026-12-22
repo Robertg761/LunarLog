@@ -6,7 +6,6 @@ import androidx.work.ExistingPeriodicWorkPolicy
 import androidx.work.PeriodicWorkRequestBuilder
 import androidx.work.WorkManager
 import androidx.work.OneTimeWorkRequestBuilder
-import androidx.work.workDataOf
 import java.time.Instant
 import java.time.Duration
 import java.time.LocalTime
@@ -120,6 +119,7 @@ object NotificationWorkScheduler {
     }
 
     fun cancelMedicationReminders(context: Context) {
+        context.getSharedPreferences(MEDICATION_CHECKPOINT, Context.MODE_PRIVATE).edit().clear().apply()
         cancelPendingMedicationReminder(context)
         WorkManager.getInstance(context).cancelUniqueWork(UNIQUE_MEDICATION_RESCHEDULE_WORK_NAME)
     }
@@ -128,20 +128,15 @@ object NotificationWorkScheduler {
         WorkManager.getInstance(context).cancelUniqueWork(UNIQUE_MEDICATION_REMINDER_WORK_NAME)
     }
 
+    internal const val MEDICATION_CHECKPOINT = "medication_reminder_checkpoint"
+
     fun enqueueMedicationReminder(
         context: Context,
-        scheduledEpochMillis: Long,
-        medicationIds: IntArray
+        scheduledEpochMillis: Long
     ) {
         val delayMillis = (scheduledEpochMillis - Instant.now().toEpochMilli()).coerceAtLeast(0L)
         val request = OneTimeWorkRequestBuilder<MedicationReminderWorker>()
             .setInitialDelay(delayMillis, TimeUnit.MILLISECONDS)
-            .setInputData(
-                workDataOf(
-                    MedicationReminderWorker.KEY_SCHEDULED_EPOCH_MILLIS to scheduledEpochMillis,
-                    MedicationReminderWorker.KEY_MEDICATION_IDS to medicationIds
-                )
-            )
             .build()
         WorkManager.getInstance(context).enqueueUniqueWork(
             UNIQUE_MEDICATION_REMINDER_WORK_NAME,
