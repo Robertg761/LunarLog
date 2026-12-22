@@ -247,4 +247,28 @@ class CycleRepositoryTest {
         assertTrue(result is PeriodChangeResult.Success)
         coVerify { cycleDao.insertCycle(match { it.startDate == day && it.endDate == day }) }
     }
+
+    @Test
+    fun longRangeUnionsAdjacentPeriodsWithOneReadAndExplicitEnd() = runTest {
+        val today = LocalDate.now()
+        val start = today.minusYears(3)
+        val a = Cycle(1, start.minusDays(2), start.minusDays(1))
+        val b = Cycle(2, today.minusDays(1), null)
+        coEvery { cycleDao.getAllCyclesSync() } returns listOf(b, a)
+        val result = repository.setPeriodRange(start, today, ongoing = false)
+        assertTrue(result is PeriodChangeResult.Success)
+        coVerify(exactly = 1) { cycleDao.getAllCyclesSync() }
+        coVerify { cycleDao.deleteCycle(b); cycleDao.updateCycle(a.copy(endDate = today)) }
+    }
+
+    @Test
+    fun todayCanBeClosedOrOngoingAndTomorrowIsRejected() = runTest {
+        val today = LocalDate.now()
+        coEvery { cycleDao.getAllCyclesSync() } returns emptyList()
+        repository.setPeriodRange(today, today, ongoing = true)
+        repository.setPeriodRange(today, today, ongoing = false)
+        coVerify { cycleDao.insertCycle(Cycle(startDate = today, endDate = null)) }
+        coVerify { cycleDao.insertCycle(Cycle(startDate = today, endDate = today)) }
+        assertTrue(repository.setPeriodRange(today, today.plusDays(1)) is PeriodChangeResult.ValidationError)
+    }
 }

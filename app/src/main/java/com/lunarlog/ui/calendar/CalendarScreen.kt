@@ -48,6 +48,7 @@ import com.lunarlog.ui.util.flowLabel
 import java.time.LocalDate
 import java.time.YearMonth
 import java.time.format.TextStyle
+import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.platform.LocalLocale
 import kotlin.math.abs
 import kotlinx.coroutines.launch
@@ -612,6 +613,10 @@ fun CalendarDayCell(
     val locale = LocalLocale.current.platformLocale
     val pressedFillColor = MaterialTheme.colorScheme.primary.copy(alpha = 0.16f)
     val pressedStrokeColor = MaterialTheme.colorScheme.primary.copy(alpha = 0.72f)
+    val spokenDate = remember(day.date, locale) {
+        day.date.format(java.time.format.DateTimeFormatter
+            .ofLocalizedDate(java.time.format.FormatStyle.FULL).withLocale(locale))
+    }
     val interactionSource = remember { MutableInteractionSource() }
     val isPressed by interactionSource.collectIsPressedAsState()
     // The ripple is suppressed on purpose (a rectangular ripple across a connected period pill
@@ -627,9 +632,7 @@ fun CalendarDayCell(
         modifier = modifier
             .semantics {
                 val statuses = buildList {
-                    if (!day.isCurrentMonth) {
-                        add(day.date.month.getDisplayName(TextStyle.FULL, locale))
-                    }
+                    add(spokenDate)
                     if (day.data.isPeriod) {
                         add("period")
                         if (day.data.flowIntensity > 0) add(flowLabel(day.data.flowIntensity))
@@ -640,11 +643,7 @@ fun CalendarDayCell(
                     if (day.data.hasLog) add("entry logged")
                     if (isToday) add("today")
                 }
-                contentDescription = if (statuses.isEmpty()) {
-                    "${day.date.dayOfMonth}"
-                } else {
-                    "${day.date.dayOfMonth}, ${statuses.joinToString(", ")}"
-                }
+                contentDescription = statuses.joinToString(", ")
                 role = Role.Button
             }
             .clickable(
@@ -852,6 +851,7 @@ fun CalendarDayCell(
         // 5. Date Text
         Text(
             text = day.date.dayOfMonth.toString(),
+            modifier = Modifier.clearAndSetSemantics { },
             // Out-of-month days used to be onSurface at 38% alpha — under 3:1 on the page and
             // barely visible where they fall inside a predicted-period fill. onSurfaceVariant at
             // full alpha is still clearly the secondary tier but stays legible on every fill.

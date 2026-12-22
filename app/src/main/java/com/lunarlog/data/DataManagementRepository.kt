@@ -8,6 +8,7 @@ import com.google.gson.JsonParser
 import com.lunarlog.BuildConfig
 import com.lunarlog.core.model.Cycle
 import com.lunarlog.core.model.DailyLog
+import com.lunarlog.data.backup.BackupStreams
 import com.lunarlog.data.backup.BackupDataV2
 import com.lunarlog.data.backup.BackupPayloadV2
 import com.lunarlog.data.backup.CycleDto
@@ -32,6 +33,12 @@ class DataManagementRepository @Inject constructor(
     private val gson = Gson()
 
     suspend fun createBackupJson(): String = withContext(Dispatchers.IO) {
+        val payload = snapshot()
+        require(BackupStreams.measure(payload) <= BackupStreams.MAX_BYTES) { "Backup exceeds 32 MiB" }
+        gson.toJson(payload)
+    }
+
+    internal suspend fun snapshot(privateRecovery: Boolean = false): BackupPayloadV2 = withContext(Dispatchers.IO) {
         val cycleDao = appDatabase.cycleDao()
         val dailyLogDao = appDatabase.dailyLogDao()
         val logEntryDao = appDatabase.logEntryDao()
@@ -127,20 +134,36 @@ class DataManagementRepository @Inject constructor(
             data = data.copy(preferences = userPreferencesRepository.createBackupPreferences())
         )
 
-        validatePayload(payload)
-        gson.toJson(payload).also {
-            require(it.toByteArray(Charsets.UTF_8).size <= LogValidation.MAX_BACKUP_BYTES) {
-                "Backup exceeds the 10 MB restore limit. Export smaller date ranges as CSV, or remove unneeded large notes before backing up."
+        validatePayload(payload, privateRecovery)
+        payload
+    }
+
+    internal suspend fun readImport(file: java.io.File): BackupPayloadV2 = withContext(Dispatchers.IO) {
+        require(file.length() <= BackupStreams.MAX_BYTES) { "Backup exceeds 32 MiB" }
+        val payload = when (BackupStreams.version(file)) {
+            1 -> {
+                require(file.length() <= LogValidation.MAX_BACKUP_BYTES) { "Legacy backup exceeds 10 MiB" }
+                requireNotNull(parseBackupPayload(file.readText())) { "Invalid legacy backup" }
             }
+            2, 3 -> BackupStreams.read(file)
+            else -> error("Unsupported backup version")
         }
+        validatePayload(payload)
+        payload
     }
 
     suspend fun restoreFromJson(json: String) = withContext(Dispatchers.IO) {
-        require(json.toByteArray(Charsets.UTF_8).size <= LogValidation.MAX_BACKUP_BYTES) { "Backup exceeds the 10 MB import limit" }
-        val payload = parseBackupPayload(json)
-            ?: throw IllegalArgumentException("Unsupported or invalid backup format")
+        require(json.toByteArray().size <= BackupStreams.MAX_BYTES) { "Backup exceeds 32 MiB" }
+        val payload = requireNotNull(parseBackupPayload(json)) { "Unsupported or invalid backup format" }
+        replaceRecords(payload)
+        payload.data.preferences?.let { userPreferencesRepository.restoreBackupPreferences(it) }
+    }
 
-        validatePayload(payload)
+    internal suspend fun replaceRecords(
+        payload: BackupPayloadV2,
+        privateRecovery: Boolean = false
+    ) = withContext(Dispatchers.IO) {
+        validatePayload(payload, privateRecovery)
 
         val cycleDao = appDatabase.cycleDao()
         val medicationDao = appDatabase.medicationDao()
@@ -269,8 +292,6 @@ class DataManagementRepository @Inject constructor(
                 dailyLogRepository.rebuildDailyLogAggregateInTransaction(dateEpochDay)
             }
         }
-
-        payload.data.preferences?.let { userPreferencesRepository.restoreBackupPreferences(it) }
     }
 
     suspend fun nukeData() = withContext(Dispatchers.IO) {
@@ -281,13 +302,36 @@ class DataManagementRepository @Inject constructor(
     }
 
     suspend fun previewBackup(json: String): String = withContext(Dispatchers.IO) {
-        require(json.toByteArray(Charsets.UTF_8).size <= LogValidation.MAX_BACKUP_BYTES) { "Backup exceeds 10 MiB" }
+        require(json.toByteArray().size <= BackupStreams.MAX_BYTES) { "Backup exceeds 32 MiB" }
         val payload = parseBackupPayload(json) ?: throw IllegalArgumentException("Unsupported backup")
         validatePayload(payload)
+        describeBackup(payload)
+    }
+
+    internal fun describeBackup(payload: BackupPayloadV2): String {
         val data = payload.data
-        val dates = data.cycles.map { it.startEpochDay } + data.dailyLogs.map { it.dateEpochDay } + data.logEntries.map { it.dateEpochDay } + data.medicationLogs.map { it.dateEpochDay }
-        "${data.cycles.size} periods, ${data.dailyLogs.size} daily summaries, ${data.logEntries.size} entries, ${data.medications.size} medications, ${data.medicationLogs.size} dose records." +
-            (dates.minOrNull()?.let { "\nDates: ${LocalDate.ofEpochDay(it)} to ${LocalDate.ofEpochDay(dates.max())}." } ?: "\nNo dated records.")
+        val dates = sequence {
+            for (cycle in data.cycles) {
+                yield(cycle.startEpochDay)
+                cycle.endEpochDay?.let { yield(it) }
+            }
+            for (med in data.medications) {
+                yield(med.startDateEpochDay)
+                med.endDateEpochDay?.let { yield(it) }
+            }
+            for (log in data.dailyLogs) yield(log.dateEpochDay)
+            for (entry in data.logEntries) yield(entry.dateEpochDay)
+            for (dose in data.medicationLogs) yield(dose.dateEpochDay)
+        }
+        return buildString {
+            append("${data.cycles.size} periods, ${data.dailyLogs.size} daily summaries, ${data.logEntries.size} entries, ")
+            append("${data.medications.size} medications, ${data.medicationLogs.size} dose records.")
+            val first = dates.minOrNull()
+            if (first == null) append("\nNo dated records.")
+            else append("\nDates: ${LocalDate.ofEpochDay(first)} to ${LocalDate.ofEpochDay(dates.max())}.")
+            if (data.cycles.any { it.endEpochDay == null }) append(" Includes an ongoing period.")
+            append(if (data.preferences == null) "\nKeeps current settings." else "\nRestores theme and reminder settings.")
+        }
     }
 
     private fun parseBackupPayload(json: String): BackupPayloadV2? {
@@ -382,10 +426,11 @@ class DataManagementRepository @Inject constructor(
         }
     }
 
-    private fun validatePayload(payload: BackupPayloadV2) {
+    private fun validatePayload(payload: BackupPayloadV2, privateRecovery: Boolean = false) {
         val data = payload.data
-        require(listOf(data.cycles.size, data.dailyLogs.size, data.logEntries.size, data.medications.size,
-            data.medicationLogs.size, data.symptomDefinitions.size).sum() <= LogValidation.MAX_BACKUP_RECORDS) { "Backup contains too many records" }
+        require(privateRecovery || BackupStreams.recordCount(payload) <= BackupStreams.MAX_RECORDS) {
+            "Backup exceeds 250,000 records"
+        }
         val granularDates = data.logEntries.mapTo(mutableSetOf()) { it.dateEpochDay }
 
         fun requireDate(epochDay: Long, label: String): LocalDate = try {

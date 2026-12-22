@@ -44,7 +44,11 @@ import com.lunarlog.ui.theme.Spacing
 import com.lunarlog.ui.theme.cycleColors
 import java.time.Instant
 import java.time.ZoneId
-import java.time.temporal.ChronoUnit
+import java.time.LocalDate
+import androidx.compose.material3.SelectableDates
+import androidx.compose.material3.TextButton
+import androidx.compose.material3.AlertDialog
+import androidx.compose.runtime.saveable.rememberSaveable
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -53,29 +57,52 @@ fun LogPeriodScreen(
     viewModel: LogPeriodViewModel = hiltViewModel()
 ) {
     val cycle = cycleColors
-    val datePickerState = rememberDateRangePickerState()
+    var today by remember { mutableStateOf(LocalDate.now()) }
+    com.lunarlog.ui.util.ObserveDateChanges { today = it }
+    val datePickerState = rememberDateRangePickerState(
+        selectableDates = remember {
+            object : SelectableDates {
+                override fun isSelectableDate(utcTimeMillis: Long) =
+                    Instant.ofEpochMilli(utcTimeMillis).atZone(ZoneId.of("UTC")).toLocalDate() <= today
+                override fun isSelectableYear(year: Int) = year <= today.year
+            }
+        }
+    )
     val uiState by viewModel.uiState.collectAsState()
     val snackbarHostState = remember { SnackbarHostState() }
     var showSuccess by remember { mutableStateOf(false) }
     val isReady = datePickerState.selectedStartDateMillis != null
 
-    // Calculate duration text
-    val durationText = remember(datePickerState.selectedStartDateMillis, datePickerState.selectedEndDateMillis) {
-        val start = datePickerState.selectedStartDateMillis
-        val end = datePickerState.selectedEndDateMillis
-
-        if (start != null) {
-            if (end != null) {
-                val s = Instant.ofEpochMilli(start).atZone(ZoneId.of("UTC")).toLocalDate()
-                val e = Instant.ofEpochMilli(end).atZone(ZoneId.of("UTC")).toLocalDate()
-                val days = ChronoUnit.DAYS.between(s, e) + 1
-                "$days days selected"
-            } else {
-                "Select end date"
+    val start = datePickerState.selectedStartDateMillis
+    val end = datePickerState.selectedEndDateMillis ?: start
+    val days = if (start != null && end != null) (end - start) / 86_400_000L + 1 else 0L
+    val endsToday = end == today.toEpochDay() * 86_400_000L
+    var ongoing by rememberSaveable(start, end, endsToday) {
+        mutableStateOf(endsToday && datePickerState.selectedEndDateMillis == null)
+    }
+    val durationText = when {
+        !isReady -> "Select dates"
+        ongoing -> "Ongoing through today"
+        endsToday -> "End today ($days d)"
+        days == 1L -> "Log one day"
+        else -> "Log $days days"
+    }
+    var confirmRange by remember { mutableStateOf(false) }
+    fun saveSelection() {
+        if (start != null && end != null) viewModel.savePeriod(start, end, ongoing && endsToday)
+    }
+    if (confirmRange) {
+        AlertDialog(
+            onDismissRequest = { confirmRange = false },
+            title = { Text("Log $days consecutive days?") },
+            text = { Text("This joins periods that overlap or touch these dates. $durationText.") },
+            confirmButton = {
+                TextButton(onClick = { confirmRange = false; saveSelection() }) { Text("Save") }
+            },
+            dismissButton = {
+                TextButton(onClick = { confirmRange = false }) { Text("Review dates") }
             }
-        } else {
-            "Select dates"
-        }
+        )
     }
 
     LaunchedEffect(uiState.isSaved) {
@@ -104,13 +131,7 @@ fun LogPeriodScreen(
                 ExtendedFloatingActionButton(
                     onClick = {
                         if (!isReady || uiState.isSaving) return@ExtendedFloatingActionButton
-                        val startDate = datePickerState.selectedStartDateMillis
-                        val endDate = datePickerState.selectedEndDateMillis
-
-                        if (startDate != null) {
-                            val finalEndDate = endDate ?: startDate
-                            viewModel.savePeriod(startDate, finalEndDate)
-                        }
+                        if (days > 14) confirmRange = true else saveSelection()
                     },
                     expanded = true,
                     icon = {
@@ -157,6 +178,11 @@ fun LogPeriodScreen(
                             style = MaterialTheme.typography.titleMedium,
                             color = cycle.onPeriodContainer
                         )
+                    }
+                }
+                if (endsToday) {
+                    TextButton(onClick = { ongoing = !ongoing }) {
+                        Text(if (ongoing) "End period today" else "Keep period ongoing")
                     }
                 }
                 if (!isReady) {

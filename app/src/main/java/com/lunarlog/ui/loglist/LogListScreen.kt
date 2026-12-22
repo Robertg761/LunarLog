@@ -298,11 +298,16 @@ private fun MedicationSection(
         Column(verticalArrangement = Arrangement.spacedBy(Spacing.md)) {
             medications.forEach { medication ->
                 val doses = logs.filter { it.medicationId == medication.id && it.taken }.sortedBy { it.timestamp }
-                val scheduled = medication.frequency != "as_needed"
+                val due = MedicationScheduler.isMedicationDueToday(medication, date)
+                val asNeeded = medication.frequency == "as_needed" && !medication.isArchived &&
+                    date.toEpochDay() >= medication.startDate &&
+                    date.toEpochDay() <= (medication.endDate ?: Long.MAX_VALUE)
+                val history = date != java.time.LocalDate.now() || (!due && !asNeeded)
+                val scheduled = due && !history
                 val remaining = (medication.dosesPerDay - doses.size).coerceAtLeast(0)
                 LunarLogCard(modifier = Modifier.fillMaxWidth()) {
                     Text(medication.name, style = MaterialTheme.typography.titleMedium)
-                    if (medication.dosage.isNotBlank()) Text(medication.dosage,
+                    if (!history && medication.dosage.isNotBlank()) Text(medication.dosage,
                         style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
                     Spacer(Modifier.height(Spacing.sm))
                     Text(if (scheduled) stringResource(R.string.dose_progress, doses.size, medication.dosesPerDay)
@@ -326,6 +331,8 @@ private fun MedicationSection(
                                     style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                             }
                         }
+                    } else if (history) {
+                        Text("Dose history • $date", style = MaterialTheme.typography.bodySmall)
                     } else Text(stringResource(R.string.as_needed_help), style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant)
                     doses.forEachIndexed { index, dose ->
@@ -341,12 +348,14 @@ private fun MedicationSection(
                         }
                     }
                     Spacer(Modifier.height(Spacing.sm))
-                    val logLabel = stringResource(R.string.log_named_dose, medication.name)
+                    if (date > java.time.LocalDate.now()) return@LunarLogCard
+                    val logLabel = if (history) "Add missing dose for ${medication.name} on $date"
+                        else stringResource(R.string.log_named_dose, medication.name)
                     FilledTonalButton(onClick = { selectedId = medication.id },
                         modifier = Modifier.fillMaxWidth().semantics { contentDescription = logLabel }) {
                         Icon(Icons.Default.Add, contentDescription = null)
                         Spacer(Modifier.width(Spacing.sm))
-                        Text(stringResource(R.string.ui_log_dose_a665b9))
+                        Text(if (history) "Add missing dose" else stringResource(R.string.ui_log_dose_a665b9))
                     }
                 }
             }

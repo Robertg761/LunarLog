@@ -27,7 +27,7 @@ class LogPeriodViewModel @Inject constructor(
     private val _uiState = MutableStateFlow(LogPeriodUiState())
     val uiState: StateFlow<LogPeriodUiState> = _uiState.asStateFlow()
 
-    fun savePeriod(startDate: Long, endDate: Long) {
+    fun savePeriod(startDate: Long, endDate: Long, ongoing: Boolean = false) {
         _uiState.value = _uiState.value.copy(isSaving = true, errorMessage = null)
 
         val startLocalDate = Instant.ofEpochMilli(startDate)
@@ -40,7 +40,7 @@ class LogPeriodViewModel @Inject constructor(
 
         viewModelScope.launch {
             try {
-                when (val result = cycleRepository.setPeriodRange(startLocalDate, endLocalDate)) {
+                when (val result = cycleRepository.setPeriodRange(startLocalDate, endLocalDate, ongoing)) {
                     is PeriodChangeResult.Success -> {
                         _uiState.value = _uiState.value.copy(
                             isSaving = false,
